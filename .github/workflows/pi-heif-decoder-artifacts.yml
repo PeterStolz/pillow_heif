@@ -27,9 +27,9 @@ concurrency:
 
 env:
   # The release line: <upstream pillow-heif version>.postN. Tags must be pi-heif-decoder-v<this>.
-  PI_HEIF_VERSION: 1.7.0.post6
-  # 69 wheels (the pyproject `[tool.cibuildwheel]` matrix on 8 platforms) + 1 sdist.
-  EXPECTED_DISTS: 70
+  PI_HEIF_VERSION: 1.9.0.post1
+  # 66 wheels (the pyproject `[tool.cibuildwheel]` matrix on 8 platforms) + 1 sdist.
+  EXPECTED_DISTS: 67
 
 jobs:
   check-version:
@@ -78,10 +78,10 @@ jobs:
 
       - name: Reduce build to oldest and newest stable Python
         if: github.event_name == 'pull_request'
-        run: echo 'CIBW_BUILD=cp310-* cp315-*' >> "$GITHUB_ENV"
+        run: echo 'CIBW_BUILD=cp311-* cp315-*' >> "$GITHUB_ENV"
 
       - name: Build and test wheels
-        uses: pypa/cibuildwheel@e090b81e30c4d855ea63bf4b6e59204c09a101ae # v4.2.1
+        uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
         env:
           CIBW_ARCHS: ${{ matrix.arch }}
           CIBW_SKIP: ${{ matrix.libc == 'manylinux' && '*-musllinux*' || '*-manylinux*' }}
@@ -130,11 +130,11 @@ jobs:
           python3 .github/transform_to-pi_heif.py "$PI_HEIF_VERSION"
 
       - name: Remove Homebrew codec libraries
-        run: brew uninstall --force --ignore-dependencies imagemagick libheif x265 aom libde265 jpeg-turbo
+        run: brew uninstall --force --ignore-dependencies imagemagick libheif x265 aom libde265
 
       - name: Reduce build to oldest and newest stable Python
         if: github.event_name == 'pull_request'
-        run: echo 'CIBW_BUILD=cp310-* cp315-*' >> "$GITHUB_ENV"
+        run: echo 'CIBW_BUILD=cp311-* cp315-*' >> "$GITHUB_ENV"
 
       - name: Build decoder-only libheif
         run: >-
@@ -144,10 +144,14 @@ jobs:
           python3 libheif/build_libs.py
 
       - name: Install dependencies for Pillow
-        run: brew install libjpeg little-cms2
+        # Keep the runner's installed libraries. Upgrading little-cms2 on
+        # macOS Intel also builds CMake and its dependencies from source.
+        run: |
+          brew list --versions jpeg-turbo || brew install jpeg-turbo
+          brew list --versions little-cms2 || brew install little-cms2
 
       - name: Build and test wheels
-        uses: pypa/cibuildwheel@e090b81e30c4d855ea63bf4b6e59204c09a101ae # v4.2.1
+        uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
         env:
           CIBW_ARCHS: ${{ matrix.arch }}
           CIBW_ENVIRONMENT_MACOS: >-
@@ -217,10 +221,10 @@ jobs:
       - name: Reduce build to oldest and newest stable Python
         if: github.event_name == 'pull_request'
         shell: bash
-        run: echo 'CIBW_BUILD=cp310-* cp315-*' >> "$GITHUB_ENV"
+        run: echo 'CIBW_BUILD=cp311-* cp315-*' >> "$GITHUB_ENV"
 
       - name: Build and test wheels
-        uses: pypa/cibuildwheel@e090b81e30c4d855ea63bf4b6e59204c09a101ae # v4.2.1
+        uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
         env:
           CIBW_ARCHS: ${{ matrix.arch }}
           CIBW_ENVIRONMENT_WINDOWS: >-

@@ -1,5 +1,64 @@
 All notable changes to this project will be documented in this file.
 
+## [1.9.0 - 2026-11-25]
+
+### Added
+
+- Pillow plugin: `Image.open()` with a file path reads only the metadata of the file, the rest of it is read when the image is loaded. The whole file was read into memory when opening before. #493
+- `PyPy 3.12` wheels added. #508
+
+### Changed
+
+- Minimum supported `Pillow` version raised to `13.0.0`.
+- Dropped `Python 3.10` support.
+- `PyPy 3.11` wheels are built for `PyPy 8.0`, `PyPy 7.3` installs build from the sdist. #498
+- Minimum required `libheif` version is `1.23.7`. #515 #523
+- `libheif` was updated from the `1.23.6` to `1.23.7` version. #515
+- A file with a metadata item that cannot be read now opens, the item is skipped; memory errors of `libheif`, including exceeded memory limits, are raised as before. #515 #525
+- HEVC data with an invalid NAL unit size raises `ValueError` instead of `EOFError`. #515
+- Pillow plugin: a file opened by path must stay unchanged on disk until `load()`, when `load()` reads from it, it raises `OSError` if its size or modification time changed in between or it was removed after it was closed. #493
+- Pillow plugin: `seek()` after `close()` raises `ValueError`, as with Pillow's own plugins. #493
+
+### Fixed
+
+- Saving a `YCbCr` image emitted the `Pillow` `DeprecationWarning` for `Image.getdata`, deprecated since `Pillow` `12.1.0`. #507
+- Images with a NAL unit larger than 16 MiB, such as big lossless images, could not be read. #515
+- Segmentation fault instead of `MemoryError` when memory ran out while the images of a file were created. #524
+- A preferred decoder ID longer than 63 bytes overflowed a buffer, opening a file raises `ValueError` now. #524
+- A file with an auxiliary image stayed in memory when the type of that image could not be read, e.g. out of memory. #524
+- When memory ran out, reading the color profile, the depth image metadata or the entity groups of a file and saving a file raised `SystemError`, `KeyError` or `RuntimeError`, sometimes later in unrelated code, instead of `MemoryError`. #524
+- Pillow plugin: `tell()` and `seek()` of an unpickled image raised `AttributeError`. #524
+
+## [1.8.1 - 2026-10-11]
+
+This is the last version that supports `Python 3.10` and `Pillow` `11`/`12`: version `1.9.0` will require `Pillow 13`, which needs `Python 3.11` or newer.
+
+### Changed
+
+- `libheif` was updated from the `1.23.4` to `1.23.6` version. #491 #499
+- Saving `;10`/`;12` data with sample values above its bit depth now raises `ValueError`. #499
+- `libx265` was updated from the `4.2` to `4.3` version. #503
+
+## [1.8.0 - 2026-09-22]
+
+### Added
+
+- Reading of entity groups: `entity_groups` key in `info` dictionary, tells which images form a stereo pair in spatial photos. #476
+- Decoding of embedded thumbnails: `HeifImage.get_thumbnail` method and `draft` in the Pillow plugin, `Image.thumbnail()` uses them instead of decoding the full image. #477
+
+### Changed
+
+- Minimum required `libheif` version is `1.23.4`. #480
+- `libheif` was updated from the `1.23.3` to `1.23.4` version. #479
+- `libde265` was updated from the `1.1.2` to `1.1.3` version. #483
+
+### Fixed
+
+- Segmentation fault when opening a file whose metadata item type is not valid UTF-8. #478
+- Pillow plugin: `load()` of a multi-frame image reloaded the frame data on every call, discarding in-place changes and failing after `thumbnail()`. #477
+- A depth image of an item type that `libheif` cannot decode made the whole file unreadable with `libheif` `1.23.4`, such depth images are now skipped. #480
+- Type checkers treated the names imported from `pillow_heif` as private since the `py.typed` marker was added in `1.7.0`: `Pyright`/`Pylance` and `mypy --strict` reported them as not exported, `Pyright`/`Pylance` autocompletion did not offer them. #490 Thanks to @BetoFernandez123
+
 ## [1.7.0 - 2026-09-06]
 
 ### Added

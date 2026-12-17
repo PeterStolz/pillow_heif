@@ -19,6 +19,7 @@ from .misc import (
     _get_heif_meta,
     _get_orientation_for_encoder,
     _get_primary_index,
+    _get_reader,
     _pil_to_supported_mode,
     _retrieve_exif,
     _retrieve_xmp,
@@ -35,6 +36,16 @@ except ImportError as ex:
     from ._deffered_error import DeferredError
 
     _pillow_heif = DeferredError(ex)
+
+
+def _save_color_profile(c_image, info: dict) -> None:
+    color_profile: dict[str, Any] = c_image.color_profile
+    if color_profile:
+        if color_profile["type"] in ("rICC", "prof"):
+            info["icc_profile"] = color_profile["data"]
+            info["icc_profile_type"] = color_profile["type"]
+        else:
+            info["nclx_profile"] = color_profile["data"]
 
 
 class BaseImage:
@@ -112,6 +123,7 @@ class BaseImage:
             when reading `data` or `stride` property of image will be loaded automatically.
         """
         if not self._data:
+            self._c_image.read_file()  # not under `_load_lock`: reading the file runs Python code
             with self._load_lock:
                 if not self._data:
                     data = self._c_image.data
@@ -150,15 +162,36 @@ class HeifAuxImage(BaseImage):
         return f"<{self.__class__.__name__} {self.size[0]}x{self.size[1]} {self.mode}>"
 
 
+class HeifThumbnail(BaseImage):
+    """Class representing the thumbnail of the :py:class:`~pillow_heif.HeifImage` class."""
+
+    def __init__(self, c_image):
+        super().__init__(c_image)
+        self.info = {
+            "bit_depth": int(c_image.bit_depth),
+        }
+        save_colorspace_chroma(c_image, self.info)
+        _save_color_profile(c_image, self.info)
+
+    def __repr__(self):
+        return f"<{self.__class__.__name__} {self.size[0]}x{self.size[1]} {self.mode}>"
+
+    def to_pillow(self) -> Image.Image:
+        """Helper method to create :external:py:class:`~PIL.Image.Image` class.
+
+        :returns: :external:py:class:`~PIL.Image.Image` class created from an image.
+        """
+        image = super().to_pillow()
+        image.info = self.info.copy()
+        return image
+
+
 class HeifImage(BaseImage):
     """One image in a :py:class:`~pillow_heif.HeifFile` container."""
 
     def __init__(self, c_image):
         super().__init__(c_image)
-        metadata: list[dict] = c_image.metadata
-        # The extension returns None for a metadata block libheif could not read.
-        if None in metadata:
-            raise ValueError("Invalid input: unreadable HEIF metadata block")
+        metadata: list[dict] = [i for i in c_image.metadata if i is not None]
         exif = _retrieve_exif(metadata)
         xmp = _retrieve_xmp(metadata)
         thumbnails: list[int | None] = [i for i in c_image.thumbnails if i is not None] if options.THUMBNAILS else []
@@ -202,13 +235,7 @@ class HeifImage(BaseImage):
         if tiling:
             self.info["tiling"] = tiling
         save_colorspace_chroma(c_image, self.info)
-        color_profile: dict[str, Any] = c_image.color_profile
-        if color_profile:
-            if color_profile["type"] in ("rICC", "prof"):
-                self.info["icc_profile"] = color_profile["data"]
-                self.info["icc_profile_type"] = color_profile["type"]
-            else:
-                self.info["nclx_profile"] = color_profile["data"]
+        _save_color_profile(c_image, self.info)
 
     def __repr__(self):
         s_bytes = f"{len(self.data)} bytes" if self._data or isinstance(self._c_image, MimCImage) else "no"
@@ -250,6 +277,28 @@ class HeifImage(BaseImage):
         aux_image = self._c_image.get_aux_image(aux_id)
         return HeifAuxImage(aux_image)
 
+    def get_thumbnail(self, index: int) -> HeifThumbnail:
+        """Method to retrieve the thumbnail at the given position of ``info["thumbnails"]``.
+
+        :exception IndexError: If there is no thumbnail with such index.
+
+        :returns: a :py:class:`~pillow_heif.heif.HeifThumbnail` class instance.
+        """
+        return HeifThumbnail(self._c_image.get_thumbnail(index))
+
+
+def _preferred_decoder(mimetype: str) -> str:
+    if mimetype.find("avif") != -1:
+        decoder_id = options.PREFERRED_DECODER.get("AVIF", "")
+    elif mimetype.find("heic") != -1 or mimetype.find("heif") != -1:
+        decoder_id = options.PREFERRED_DECODER.get("HEIF", "")
+    else:
+        decoder_id = ""
+    # the C module has room for 63 bytes, checked before the file is parsed
+    if isinstance(decoder_id, str) and len(decoder_id.encode()) > 63:
+        raise ValueError("decoder ID is longer than 63 bytes")
+    return decoder_id
+
 
 class HeifFile:
     """Representation of the :py:class:`~pillow_heif.HeifImage` classes container.
@@ -269,20 +318,18 @@ class HeifFile:
         if hasattr(fp, "seek"):
             fp.seek(0, SEEK_SET)
 
+        self._images: list[HeifImage] = []
         if fp is None:
             images = []
+            entity_groups = []
             mimetype = ""
         else:
-            fp_bytes = _get_bytes(fp)
+            reader, fp_bytes = _get_reader(fp, kwargs.get("filename")) if kwargs.get("lazy_read") else (None, b"")
+            if reader is None:
+                fp_bytes = _get_bytes(fp)
             mimetype = get_file_mimetype(fp_bytes)
-            if mimetype.find("avif") != -1:
-                preferred_decoder = options.PREFERRED_DECODER.get("AVIF", "")
-            elif mimetype.find("heic") != -1 or mimetype.find("heif") != -1:
-                preferred_decoder = options.PREFERRED_DECODER.get("HEIF", "")
-            else:
-                preferred_decoder = ""
-            images = _pillow_heif.load_file(
-                fp_bytes,
+            preferred_decoder = _preferred_decoder(mimetype)
+            load_args = (
                 options.DECODE_THREADS,
                 convert_hdr_to_8bit,
                 bgr_mode,
@@ -291,12 +338,39 @@ class HeifFile:
                 preferred_decoder,
                 options.DISABLE_SECURITY_LIMITS,
             )
+            try:
+                images, entity_groups = self._load_file(fp_bytes if reader is None else reader, reader, load_args)
+            except (ValueError, SyntaxError, RuntimeError, EOFError):
+                if reader is None:
+                    raise
+                # libheif reads a few valid files only from memory, e.g. with an `ftyp` box bigger than 1 KB
+                fp.seek(0)
+                images, entity_groups = self._load_file(_get_bytes(fp), None, load_args)
         self.mimetype = mimetype
-        self._images: list[HeifImage] = [HeifImage(i) for i in images if i is not None]
         self.primary_index = 0
         for index, _ in enumerate(self._images):
             if _.info.get("primary", False):
                 self.primary_index = index
+        if entity_groups:
+            item_ids = {c_image.item_id: index for index, c_image in enumerate(images)}
+            for group in entity_groups:
+                group["images"] = [item_ids.get(i) for i in group["entities"]]
+            for image in self._images:
+                image.info["entity_groups"] = deepcopy(entity_groups)
+
+    def _load_file(self, file_data, reader, load_args):
+        while True:
+            try:
+                result = _pillow_heif.load_file(file_data, *load_args)
+                if result is not None:
+                    images = [i for i in result[0] if i is not None]
+                    self._images = [HeifImage(i) for i in images]
+            except (ValueError, SyntaxError, RuntimeError, EOFError):
+                if reader is None or not reader.missing:
+                    raise
+            # `libheif` fails to read a part of the file that is not loaded yet, the reader remembers which one.
+            if reader is None or not reader.fetch_missing():
+                return images, result[1]
 
     @property
     def size(self):
@@ -460,6 +534,7 @@ class HeifFile:
         )
         added_image.info = deepcopy(image.info)
         added_image.info.pop("primary", None)
+        added_image.info.pop("entity_groups", None)
         return added_image
 
     def add_from_pillow(self, image: Image.Image) -> HeifImage:

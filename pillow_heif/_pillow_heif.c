@@ -2,8 +2,8 @@
 
 #include "Python.h"
 #include "libheif/heif.h"
-#if !LIBHEIF_HAVE_VERSION(1,23,1)
-    #error "pillow_heif requires libheif >= 1.23.1"
+#if !LIBHEIF_HAVE_VERSION(1,23,7)
+    #error "pillow_heif requires libheif >= 1.23.7"
 #endif
 #include "libheif/heif_tiling.h"
 #include "libheif/heif_properties.h"
@@ -23,6 +23,7 @@
 
 #define MAX_ENCODERS 20
 #define MAX_DECODERS 20
+#define DECODER_ID_SIZE 64
 
 static struct heif_error heif_error_no = { .code = 0, .subcode = 0, .message = "" };
 
@@ -55,6 +56,8 @@ int check_error(struct heif_error error) {
 }
 
 int __PyDict_SetItemString(PyObject *p, const char *key, PyObject *val) {
+    if (!val)
+        return -1;
     int r = PyDict_SetItemString(p, key, val);
     Py_DECREF(val);
     return r;
@@ -105,13 +108,13 @@ typedef struct {
     int bgr_mode;                               // private. decode option.
     int remove_stride;                          // private. decode option.
     int hdr_to_16bit;                           // private. decode option.
-    char decoder_id[64];                        // private. decode option. optional
+    char decoder_id[DECODER_ID_SIZE];           // private. decode option. optional
     struct heif_image_handle *handle;           // private
     struct heif_image *heif_image;              // private
     const struct heif_depth_representation_info* depth_metadata; // only for image_type == 2
     uint8_t *data;                              // pointer to data after decoding
     int stride;                                 // time when it get filled depends on `remove_stride` value
-    PyObject *file_bytes;                       // private
+    PyObject *file_bytes;                       // private. bytes of the file or CtxReader
 #ifdef Py_GIL_DISABLED
     PyMutex decode_mutex;                       // protects lazy decode in free-threaded builds
 #endif
@@ -119,12 +122,312 @@ typedef struct {
 
 static PyTypeObject CtxImage_Type;
 
+typedef struct {
+    int64_t start;
+    int64_t end;
+    PyObject* data;                             // bytes
+    const char* ptr;                            // PyBytes_AS_STRING(data), taken with the GIL: on PyPy it is a function
+} ReaderSegment;
+
+typedef struct {
+    PyObject_HEAD
+    PyObject* source;                           // object with the `read_at(offset, length)` method
+    int64_t size;                               // size of the file
+    int64_t position;                           // position of libheif in the file
+    ReaderSegment* segments;                    // parts of the file that were read
+    int n_segments;
+    int64_t chunk;                              // number of bytes to read next time
+    int n_fetches;                              // reads of missing parts while the file is parsed
+    int64_t missing_start;                      // first range libheif failed to read, -1 when there is none
+    int64_t missing_end;
+    PyThread_type_lock segments_lock;           // libheif calls `read` from its threads, without the GIL
+    PyThread_type_lock fetch_lock;              // one read of the file at a time
+    unsigned long fetch_owner;                  // thread that holds `fetch_lock`, 0 when none
+    int loaded_all;                             // the whole file is read, nothing is read from it anymore
+} CtxReaderObject;
+
+static PyTypeObject CtxReader_Type;
+
 int get_stride(CtxImageObject *ctx_image) {
     int stride = ctx_image->width * ctx_image->n_channels;
     if ((ctx_image->bits > 8) && (!ctx_image->hdr_to_8bit))
         stride = stride * 2;
     return stride;
 }
+
+/* =========== CtxReader ======== */
+
+#define READER_FIRST_CHUNK (128 * 1024)
+#define READER_MAX_FETCHES 4
+#define READER_MAX_READ ((int64_t)1 << 30)
+
+static int64_t _reader_get_position(void* userdata) {
+    return ((CtxReaderObject*)userdata)->position;
+}
+
+static int _reader_seek(int64_t position, void* userdata) {
+    if ((position < 0) || (position > ((CtxReaderObject*)userdata)->size))
+        return 1;  // as libheif's own memory reader
+    ((CtxReaderObject*)userdata)->position = position;
+    return 0;
+}
+
+static enum heif_reader_grow_status _reader_wait_for_file_size(int64_t target_size, void* userdata) {
+    // libheif passes an unsigned size, above INT64_MAX it is negative here
+    if ((target_size >= 0) && (target_size <= ((CtxReaderObject*)userdata)->size))
+        return heif_reader_grow_status_size_reached;
+    return heif_reader_grow_status_size_beyond_eof;
+}
+
+static int _reader_read(void* data, size_t size, void* userdata) {
+    CtxReaderObject* self = (CtxReaderObject*)userdata;
+    int64_t start = self->position;
+    int64_t position = start;
+    int64_t end = start + (int64_t)size;
+    PyThread_acquire_lock(self->segments_lock, WAIT_LOCK);
+    while (position < end) {
+        int i;
+        for (i = 0; i < self->n_segments; i++) {
+            if ((position >= self->segments[i].start) && (position < self->segments[i].end))
+                break;
+        }
+        if (i == self->n_segments)
+            break;
+        int64_t n_bytes = ((end < self->segments[i].end) ? end : self->segments[i].end) - position;
+        memcpy((char*)data + (position - start),
+               self->segments[i].ptr + (position - self->segments[i].start),
+               (size_t)n_bytes);
+        position += n_bytes;
+    }
+    int result = (position < end);
+    if (!result)
+        self->position = end;
+    else if ((self->missing_start < 0) && (position >= 0) && (end <= self->size)) {
+        self->missing_start = position;
+        self->missing_end = end;
+    }
+    PyThread_release_lock(self->segments_lock);
+    return result;
+}
+
+// The callbacks never call the Python C API: libheif holds a process-wide mutex while it reads the data of an item.
+static struct heif_reader ph_reader = {
+    .reader_api_version = 1,
+    .get_position = _reader_get_position,
+    .read = _reader_read,
+    .seek = _reader_seek,
+    .wait_for_file_size = _reader_wait_for_file_size,
+};
+
+static int _reader_lock(CtxReaderObject* self) {
+    if (!PyThread_acquire_lock(self->fetch_lock, NOWAIT_LOCK)) {
+        if (self->fetch_owner == PyThread_get_thread_ident()) {
+            // e.g. a signal handler decodes another image of this file while this thread reads it
+            PyErr_SetString(PyExc_RuntimeError, "the file is being read by this thread");
+            return 0;
+        }
+        Py_BEGIN_ALLOW_THREADS
+        PyThread_acquire_lock(self->fetch_lock, WAIT_LOCK);
+        Py_END_ALLOW_THREADS
+    }
+    self->fetch_owner = PyThread_get_thread_ident();
+    return 1;
+}
+
+static void _reader_unlock(CtxReaderObject* self) {
+    self->fetch_owner = 0;
+    PyThread_release_lock(self->fetch_lock);
+}
+
+static int64_t _reader_loaded_until(CtxReaderObject* self, int64_t position) {
+    for (int i = 0; i < self->n_segments; i++) {
+        if ((position >= self->segments[i].start) && (position < self->segments[i].end)) {
+            position = self->segments[i].end;
+            i = -1;
+        }
+    }
+    return position;
+}
+
+static int _reader_fetch_segment(CtxReaderObject* self, int64_t start, int64_t length) {
+    PyObject* data = PyObject_CallMethod(self->source, "read_at", "Ln", (long long)start, (Py_ssize_t)length);
+    if (!data)
+        return 0;
+    if ((!PyBytes_Check(data)) || (PyBytes_GET_SIZE(data) != (Py_ssize_t)length)) {
+        Py_DECREF(data);
+        PyErr_SetString(PyExc_EOFError, "file is truncated");
+        return 0;
+    }
+
+    ReaderSegment* segments = (ReaderSegment*)malloc((self->n_segments + 1) * sizeof(ReaderSegment));
+    if (!segments) {
+        Py_DECREF(data);
+        PyErr_NoMemory();
+        return 0;
+    }
+    memcpy(segments, self->segments, self->n_segments * sizeof(ReaderSegment));
+    segments[self->n_segments].start = start;
+    segments[self->n_segments].end = start + length;
+    segments[self->n_segments].data = data;
+    segments[self->n_segments].ptr = PyBytes_AS_STRING(data);
+
+    PyThread_acquire_lock(self->segments_lock, WAIT_LOCK);
+    ReaderSegment* old_segments = self->segments;
+    self->segments = segments;
+    self->n_segments += 1;
+    PyThread_release_lock(self->segments_lock);
+    free(old_segments);
+    return 1;
+}
+
+static int _reader_fetch(CtxReaderObject* self, int64_t start, int64_t length) {
+    if (length > self->size - start)
+        length = self->size - start;
+    // macOS fails a read of 2 GiB or more with EINVAL
+    while (length > 0) {
+        int64_t part = length < READER_MAX_READ ? length : READER_MAX_READ;
+        if (!_reader_fetch_segment(self, start, part))
+            return 0;
+        start += part;
+        length -= part;
+    }
+    return 1;
+}
+
+static int _reader_load_all(CtxReaderObject* self) {
+    int64_t position = _reader_loaded_until(self, 0);
+    while (position < self->size) {
+        int64_t next_start = self->size;
+        for (int i = 0; i < self->n_segments; i++) {
+            if ((self->segments[i].start > position) && (self->segments[i].start < next_start))
+                next_start = self->segments[i].start;
+        }
+        if (!_reader_fetch(self, position, next_start - position))
+            return 0;
+        position = _reader_loaded_until(self, position);
+    }
+    self->loaded_all = 1;
+    return 1;
+}
+
+static int _reader_read_rest(CtxReaderObject* self) {
+    if (self->loaded_all)
+        return 1;
+    if (!_reader_lock(self))
+        return 0;
+    int loaded = _reader_load_all(self);
+    _reader_unlock(self);
+    return loaded;
+}
+
+static int _reader_fetch_missing(CtxReaderObject* self) {
+    int64_t start = self->missing_start;
+    int64_t end = self->missing_end;
+    self->missing_start = -1;
+    // every read costs one more parse: a file that is needed in many parts is read whole
+    if (++self->n_fetches > READER_MAX_FETCHES)
+        return _reader_load_all(self);
+
+    int64_t previous_end = 0;
+    int64_t next_start = self->size;
+    for (int i = 0; i < self->n_segments; i++) {
+        if ((self->segments[i].end <= start) && (self->segments[i].end > previous_end))
+            previous_end = self->segments[i].end;
+        if ((self->segments[i].start > start) && (self->segments[i].start < next_start))
+            next_start = self->segments[i].start;
+    }
+    if (end < next_start) {
+        if (start - previous_end <= self->chunk)
+            start = previous_end;
+        if (end - start < self->chunk)
+            end = start + self->chunk;
+    }
+    if (end > next_start)
+        end = next_start;
+    // what follows is loaded, libheif reads this part of the file backwards
+    if (end - start < self->chunk)
+        start = end - self->chunk;
+    if (start < previous_end)
+        start = previous_end;
+    self->chunk *= 2;
+    return _reader_fetch(self, start, end - start);
+}
+
+static PyObject* _CtxReader_fetch_missing(CtxReaderObject* self) {
+    if (self->missing_start < 0)
+        Py_RETURN_FALSE;
+    if (!_reader_lock(self))
+        return NULL;
+    int result = _reader_fetch_missing(self);
+    _reader_unlock(self);
+    if (!result)
+        return NULL;
+    Py_RETURN_TRUE;
+}
+
+static PyObject* _CtxReader_missing(CtxReaderObject* self, void* closure) {
+    return PyBool_FromLong(self->missing_start >= 0);
+}
+
+static void _CtxReader_destructor(CtxReaderObject* self) {
+    for (int i = 0; i < self->n_segments; i++)
+        Py_DECREF(self->segments[i].data);
+    free(self->segments);
+    if (self->segments_lock)
+        PyThread_free_lock(self->segments_lock);
+    if (self->fetch_lock)
+        PyThread_free_lock(self->fetch_lock);
+    Py_XDECREF(self->source);
+    PyObject_Del(self);
+}
+
+static PyObject* _CtxReader(PyObject* self, PyObject* args) {
+    PyObject *source, *head;
+    long long size;
+
+    if (!PyArg_ParseTuple(args, "OLS", &source, &size, &head))
+        return NULL;
+
+    CtxReaderObject* reader = PyObject_New(CtxReaderObject, &CtxReader_Type);
+    if (!reader)
+        return NULL;
+    reader->source = NULL;
+    reader->size = size;
+    reader->position = 0;
+    reader->n_segments = 0;
+    reader->chunk = READER_FIRST_CHUNK;
+    reader->n_fetches = 0;
+    reader->missing_start = -1;
+    reader->missing_end = -1;
+    reader->fetch_owner = 0;
+    reader->loaded_all = 0;
+    reader->segments = (ReaderSegment*)malloc(sizeof(ReaderSegment));
+    reader->segments_lock = PyThread_allocate_lock();
+    reader->fetch_lock = PyThread_allocate_lock();
+    if ((!reader->segments) || (!reader->segments_lock) || (!reader->fetch_lock)) {
+        _CtxReader_destructor(reader);
+        return PyErr_NoMemory();
+    }
+    reader->segments[0].start = 0;
+    reader->segments[0].end = (int64_t)PyBytes_GET_SIZE(head);
+    reader->segments[0].data = head;
+    reader->segments[0].ptr = PyBytes_AS_STRING(head);
+    Py_INCREF(head);
+    reader->n_segments = 1;
+    reader->source = source;
+    Py_INCREF(source);
+    return (PyObject*)reader;
+}
+
+static struct PyMethodDef _CtxReader_methods[] = {
+    {"fetch_missing", (PyCFunction)_CtxReader_fetch_missing, METH_NOARGS},
+    {NULL, NULL}
+};
+
+static struct PyGetSetDef _CtxReader_getseters[] = {
+    {"missing", (getter)_CtxReader_missing, NULL, NULL, NULL},
+    {NULL, NULL, NULL, NULL, NULL}
+};
 
 /* =========== CtxWriteImage ======== */
 
@@ -943,8 +1246,10 @@ static PyObject* _CtxWrite_finalize(CtxWriteObject* self) {
     if (!check_error(error)) {
         if (ret != NULL)
             return ret;
-        PyErr_SetString(PyExc_RuntimeError, "Unknown runtime or memory error");
+        if (!PyErr_Occurred())  // `MemoryError` of the write callback
+            PyErr_SetString(PyExc_RuntimeError, "Unknown runtime or memory error");
     }
+    Py_XDECREF(ret);
     return NULL;
 }
 
@@ -1223,55 +1528,76 @@ static PyObject* _CtxImage_color_profile(CtxImageObject* self, void* closure) {
             heif_nclx_color_profile_free(nclx_profile);
             return NULL;
         }
-        __PyDict_SetItemString(result, "type", PyUnicode_FromString("nclx"));
+        if (__PyDict_SetItemString(result, "type", PyUnicode_FromString("nclx")) < 0) {
+            heif_nclx_color_profile_free(nclx_profile);
+            Py_DECREF(result);
+            return NULL;
+        }
         PyObject* d = PyDict_New();
         if (!d) {
             heif_nclx_color_profile_free(nclx_profile);
             Py_DECREF(result);
             return NULL;
         }
-        __PyDict_SetItemString(d, "color_primaries", PyLong_FromLong(nclx_profile->color_primaries));
-        __PyDict_SetItemString(d, "transfer_characteristics", PyLong_FromLong(nclx_profile->transfer_characteristics));
-        __PyDict_SetItemString(d, "matrix_coefficients", PyLong_FromLong(nclx_profile->matrix_coefficients));
-        __PyDict_SetItemString(d, "full_range_flag", PyLong_FromLong(nclx_profile->full_range_flag));
-        __PyDict_SetItemString(d, "color_primary_red_x", PyFloat_FromDouble(nclx_profile->color_primary_red_x));
-        __PyDict_SetItemString(d, "color_primary_red_y", PyFloat_FromDouble(nclx_profile->color_primary_red_y));
-        __PyDict_SetItemString(d, "color_primary_green_x", PyFloat_FromDouble(nclx_profile->color_primary_green_x));
-        __PyDict_SetItemString(d, "color_primary_green_y", PyFloat_FromDouble(nclx_profile->color_primary_green_y));
-        __PyDict_SetItemString(d, "color_primary_blue_x", PyFloat_FromDouble(nclx_profile->color_primary_blue_x));
-        __PyDict_SetItemString(d, "color_primary_blue_y", PyFloat_FromDouble(nclx_profile->color_primary_blue_y));
-        __PyDict_SetItemString(d, "color_primary_white_x", PyFloat_FromDouble(nclx_profile->color_primary_white_x));
-        __PyDict_SetItemString(d, "color_primary_white_y", PyFloat_FromDouble(nclx_profile->color_primary_white_y));
+        // `__PyDict_SetItemString` releases the value also when it fails
+        int failed =
+            __PyDict_SetItemString(d, "color_primaries", PyLong_FromLong(nclx_profile->color_primaries)) < 0 ||
+            __PyDict_SetItemString(
+                d, "transfer_characteristics", PyLong_FromLong(nclx_profile->transfer_characteristics)) < 0 ||
+            __PyDict_SetItemString(d, "matrix_coefficients", PyLong_FromLong(nclx_profile->matrix_coefficients)) < 0 ||
+            __PyDict_SetItemString(d, "full_range_flag", PyLong_FromLong(nclx_profile->full_range_flag)) < 0 ||
+            __PyDict_SetItemString(
+                d, "color_primary_red_x", PyFloat_FromDouble(nclx_profile->color_primary_red_x)) < 0 ||
+            __PyDict_SetItemString(
+                d, "color_primary_red_y", PyFloat_FromDouble(nclx_profile->color_primary_red_y)) < 0 ||
+            __PyDict_SetItemString(
+                d, "color_primary_green_x", PyFloat_FromDouble(nclx_profile->color_primary_green_x)) < 0 ||
+            __PyDict_SetItemString(
+                d, "color_primary_green_y", PyFloat_FromDouble(nclx_profile->color_primary_green_y)) < 0 ||
+            __PyDict_SetItemString(
+                d, "color_primary_blue_x", PyFloat_FromDouble(nclx_profile->color_primary_blue_x)) < 0 ||
+            __PyDict_SetItemString(
+                d, "color_primary_blue_y", PyFloat_FromDouble(nclx_profile->color_primary_blue_y)) < 0 ||
+            __PyDict_SetItemString(
+                d, "color_primary_white_x", PyFloat_FromDouble(nclx_profile->color_primary_white_x)) < 0 ||
+            __PyDict_SetItemString(
+                d, "color_primary_white_y", PyFloat_FromDouble(nclx_profile->color_primary_white_y)) < 0;
         heif_nclx_color_profile_free(nclx_profile);
-        __PyDict_SetItemString(result, "data", d);
+        if (failed || __PyDict_SetItemString(result, "data", d) < 0) {
+            if (failed)
+                Py_DECREF(d);
+            Py_DECREF(result);
+            return NULL;
+        }
         return result;
     }
 
     PyObject* result = PyDict_New();
-    if (!result) {
+    if (!result)
+        return NULL;
+    if (__PyDict_SetItemString(
+            result, "type", PyUnicode_FromString(profile_type == heif_color_profile_type_rICC ? "rICC" : "prof")) < 0) {
+        Py_DECREF(result);
         return NULL;
     }
-    __PyDict_SetItemString(
-        result, "type", PyUnicode_FromString(profile_type == heif_color_profile_type_rICC ? "rICC" : "prof"));
     size_t size = heif_image_handle_get_raw_color_profile_size(self->handle);
+    PyObject* data_bytes = NULL;
     if (!size)
-        __PyDict_SetItemString(result, "data", PyBytes_FromString(""));
+        data_bytes = PyBytes_FromString("");
     else {
         void* data = malloc(size);
         if (!data) {
             Py_DECREF(result);
-            result = NULL;
-            PyErr_NoMemory();
+            return PyErr_NoMemory();
         }
-        else {
-            if (!check_error(heif_image_handle_get_raw_color_profile(self->handle, data)))
-                __PyDict_SetItemString(result, "data", PyBytes_FromStringAndSize(data, size));
-            else {
-                Py_DECREF(result);
-                result = NULL;
-            }
-            free(data);
-        }
+        if (!check_error(heif_image_handle_get_raw_color_profile(self->handle, data)))
+            data_bytes = PyBytes_FromStringAndSize(data, size);
+        free(data);
+    }
+    // `data_bytes` is NULL with the exception set when it could not be read
+    if (__PyDict_SetItemString(result, "data", data_bytes) < 0) {
+        Py_DECREF(result);
+        return NULL;
     }
     return result;
 }
@@ -1319,9 +1645,32 @@ static PyObject* _CtxImage_metadata(CtxImageObject* self, void* closure) {
                     free(meta_ids);
                     return NULL;
                 }
-                __PyDict_SetItemString(meta_item_info, "type", PyUnicode_FromString(type));
-                __PyDict_SetItemString(meta_item_info, "content_type", PyUnicode_FromString(content_type));
-                __PyDict_SetItemString(meta_item_info, "data", PyBytes_FromStringAndSize((char*)data, size));
+                if (!type)
+                    type = "";
+                if (!content_type)
+                    content_type = "";
+                // the item type is a raw 4CC, it is not always valid UTF-8
+                if (__PyDict_SetItemString(
+                        meta_item_info, "type", PyUnicode_DecodeLatin1(type, strlen(type), NULL)) < 0 ||
+                    __PyDict_SetItemString(
+                        meta_item_info, "content_type",
+                        PyUnicode_DecodeLatin1(content_type, strlen(content_type), NULL)) < 0 ||
+                    __PyDict_SetItemString(
+                        meta_item_info, "data", PyBytes_FromStringAndSize((char*)data, size)) < 0) {
+                    Py_DECREF(meta_item_info);
+                    free(data);
+                    Py_DECREF(meta_list);
+                    free(meta_ids);
+                    return NULL;
+                }
+            }
+            else if (error.code == heif_error_Memory_allocation_error) {
+                // a security limit was exceeded: the item is readable, the file must not open without it
+                free(data);
+                Py_DECREF(meta_list);
+                free(meta_ids);
+                check_error(error);
+                return NULL;
             }
             free(data);
             if (!meta_item_info) {
@@ -1340,23 +1689,22 @@ static PyObject* _CtxImage_metadata(CtxImageObject* self, void* closure) {
         if (!self->depth_metadata)
             return meta;
 
-        if (self->depth_metadata->has_z_near)
-            __PyDict_SetItemString(meta, "z_near", PyFloat_FromDouble(self->depth_metadata->z_near));
-        if (self->depth_metadata->has_z_far)
-            __PyDict_SetItemString(meta, "z_far", PyFloat_FromDouble(self->depth_metadata->z_far));
-        if (self->depth_metadata->has_d_min)
-            __PyDict_SetItemString(meta, "d_min", PyFloat_FromDouble(self->depth_metadata->d_min));
-        if (self->depth_metadata->has_d_max)
-            __PyDict_SetItemString(meta, "d_max", PyFloat_FromDouble(self->depth_metadata->d_max));
-
-        __PyDict_SetItemString(
-            meta, "representation_type", PyLong_FromUnsignedLong(self->depth_metadata->depth_representation_type));
-        __PyDict_SetItemString(
-            meta, "disparity_reference_view", PyLong_FromUnsignedLong(self->depth_metadata->disparity_reference_view));
-
-        __PyDict_SetItemString(
-            meta, "nonlinear_representation_model_size",
-            PyLong_FromUnsignedLong(self->depth_metadata->depth_nonlinear_representation_model_size));
+        const struct heif_depth_representation_info* info = self->depth_metadata;
+        // `__PyDict_SetItemString` releases the value also when it fails
+        if ((info->has_z_near && __PyDict_SetItemString(meta, "z_near", PyFloat_FromDouble(info->z_near)) < 0) ||
+            (info->has_z_far && __PyDict_SetItemString(meta, "z_far", PyFloat_FromDouble(info->z_far)) < 0) ||
+            (info->has_d_min && __PyDict_SetItemString(meta, "d_min", PyFloat_FromDouble(info->d_min)) < 0) ||
+            (info->has_d_max && __PyDict_SetItemString(meta, "d_max", PyFloat_FromDouble(info->d_max)) < 0) ||
+            __PyDict_SetItemString(
+                meta, "representation_type", PyLong_FromUnsignedLong(info->depth_representation_type)) < 0 ||
+            __PyDict_SetItemString(
+                meta, "disparity_reference_view", PyLong_FromUnsignedLong(info->disparity_reference_view)) < 0 ||
+            __PyDict_SetItemString(
+                meta, "nonlinear_representation_model_size",
+                PyLong_FromUnsignedLong(info->depth_nonlinear_representation_model_size)) < 0) {
+            Py_DECREF(meta);
+            return NULL;
+        }
         // need an example file with this info. need info about depth_nonlinear_representation_model
         return meta;
     }
@@ -1401,6 +1749,10 @@ int decode_image(CtxImageObject* self) {
     enum heif_colorspace colorspace;
     enum heif_chroma chroma;
     enum heif_channel channel;
+
+    // the first decode reads the rest of the file, nothing is read from it after that
+    if ((Py_TYPE(self->file_bytes) == &CtxReader_Type) && (!_reader_read_rest((CtxReaderObject*)self->file_bytes)))
+        return 0;
 
     Py_BEGIN_ALLOW_THREADS
     struct heif_decoding_options *decode_options = heif_decoding_options_alloc();
@@ -1512,7 +1864,7 @@ static PyObject* _CtxImage_depth_image_list(CtxImageObject* self, void* closure)
         return PyErr_NoMemory();
 
     n_images = heif_image_handle_get_list_of_depth_image_IDs(self->handle, images_ids, n_images);
-    PyObject* images_list = PyList_New(n_images);
+    PyObject* images_list = PyList_New(0);
     if (!images_list) {
         free(images_ids);
         return NULL;
@@ -1523,11 +1875,23 @@ static PyObject* _CtxImage_depth_image_list(CtxImageObject* self, void* closure)
             self->handle, images_ids[i], self->remove_stride, self->hdr_to_16bit, self->file_bytes,
             self->decoder_id);
         if (!ctx_depth_image) {
+            if (PyErr_ExceptionMatches(PyExc_MemoryError)) {
+                Py_DECREF(images_list);
+                free(images_ids);
+                return NULL;
+            }
+            // libheif reports an item it could not parse (e.g. an unsupported item type) when the handle
+            // is requested: skip such depth images
+            PyErr_Clear();
+            continue;
+        }
+        int append_error = PyList_Append(images_list, ctx_depth_image);
+        Py_DECREF(ctx_depth_image);
+        if (append_error) {
             Py_DECREF(images_list);
             free(images_ids);
             return NULL;
         }
-        PyList_SET_ITEM(images_list, i, ctx_depth_image);
     }
     free(images_ids);
     return images_list;
@@ -1555,6 +1919,13 @@ static PyObject* _CtxImage_aux_image_ids(CtxImageObject* self, void* closure) {
     return images_list;
 }
 
+static PyObject* _CtxImage_read_file(CtxImageObject* self) {
+    // `BaseImage.load` reads the rest of the file before it takes the lock of the image: reading runs Python code
+    if ((Py_TYPE(self->file_bytes) == &CtxReader_Type) && (!_reader_read_rest((CtxReaderObject*)self->file_bytes)))
+        return NULL;
+    Py_RETURN_NONE;
+}
+
 static PyObject* _CtxImage_get_aux_image(CtxImageObject* self, PyObject* arg_image_id) {
     heif_item_id aux_image_id = (heif_item_id)PyLong_AsUnsignedLong(arg_image_id);
     return _CtxAuxImage(
@@ -1563,12 +1934,48 @@ static PyObject* _CtxImage_get_aux_image(CtxImageObject* self, PyObject* arg_ima
     );
 }
 
+static PyObject* _CtxImage_get_thumbnail(CtxImageObject* self, PyObject* arg_index) {
+    long index = PyLong_AsLong(arg_index);
+    if (index == -1 && PyErr_Occurred())
+        return NULL;
+    int n_thumbnails = heif_image_handle_get_number_of_thumbnails(self->handle);
+    if (index < 0 || index >= n_thumbnails) {
+        PyErr_Format(PyExc_IndexError, "invalid thumbnail index: %ld", index);
+        return NULL;
+    }
+    heif_item_id* thumbnail_ids = (heif_item_id*)malloc(n_thumbnails * sizeof(heif_item_id));
+    if (!thumbnail_ids)
+        return PyErr_NoMemory();
+    n_thumbnails = heif_image_handle_get_list_of_thumbnail_IDs(self->handle, thumbnail_ids, n_thumbnails);
+    if (index >= n_thumbnails) {
+        free(thumbnail_ids);
+        PyErr_Format(PyExc_IndexError, "invalid thumbnail index: %ld", index);
+        return NULL;
+    }
+    heif_item_id thumbnail_id = thumbnail_ids[index];
+    free(thumbnail_ids);
+
+    struct heif_image_handle* handle;
+    if (check_error(heif_image_handle_get_thumbnail(self->handle, thumbnail_id, &handle)))
+        return NULL;
+    enum heif_colorspace colorspace;
+    enum heif_chroma chroma;
+    if (check_error(heif_image_handle_get_preferred_decoding_colorspace(handle, &colorspace, &chroma))) {
+        heif_image_handle_release(handle);
+        return NULL;
+    }
+    return _CtxImage(
+        handle, self->hdr_to_8bit, self->bgr_mode, self->remove_stride, self->hdr_to_16bit, 0, self->file_bytes,
+        self->decoder_id, colorspace, chroma
+    );
+}
+
 static PyObject* _get_aux_type(const struct heif_image_handle* aux_handle) {
     const char* aux_type_c = NULL;
     struct heif_error error = heif_image_handle_get_auxiliary_type(aux_handle, &aux_type_c);
     if (check_error(error))
         return NULL;
-    PyObject *aux_type = PyUnicode_FromString(aux_type_c);
+    PyObject *aux_type = PyUnicode_DecodeLatin1(aux_type_c, strlen(aux_type_c), NULL);
     heif_image_handle_release_auxiliary_type(aux_handle, &aux_type_c);
     return aux_type;
 }
@@ -1579,8 +1986,6 @@ static PyObject* _CtxImage_get_aux_type(CtxImageObject* self, PyObject* arg_imag
     if (check_error(heif_image_handle_get_auxiliary_image_handle(self->handle, aux_image_id, &aux_handle)))
         return NULL;
     PyObject* aux_type = _get_aux_type(aux_handle);
-    if (!aux_type)
-        return NULL;
     heif_image_handle_release(aux_handle);
     return aux_type;
 }
@@ -1690,6 +2095,68 @@ static PyObject* _CtxImage_camera_extrinsic_matrix_rot(CtxImageObject* self, voi
     return Py_BuildValue("(ddddddddd)", rot[0], rot[1], rot[2], rot[3], rot[4], rot[5], rot[6], rot[7], rot[8]);
 }
 
+static PyObject* _CtxImage_item_id(CtxImageObject* self, void* closure) {
+    return PyLong_FromUnsignedLong(heif_image_handle_get_item_id(self->handle));
+}
+
+static PyObject* _CtxImage_transformations(CtxImageObject* self, void* closure) {
+    struct heif_context* ctx = heif_image_handle_get_context(self->handle);
+    if (!ctx)
+        return PyErr_NoMemory();
+    heif_item_id item_id = heif_image_handle_get_item_id(self->handle);
+    heif_property_id* property_ids = NULL;
+    int n_properties = heif_item_get_transformation_properties(ctx, item_id, NULL, 0);
+    if (n_properties > 0) {
+        property_ids = (heif_property_id*)malloc(n_properties * sizeof(heif_property_id));
+        if (!property_ids) {
+            heif_context_free(ctx);
+            return PyErr_NoMemory();
+        }
+        n_properties = heif_item_get_transformation_properties(ctx, item_id, property_ids, n_properties);
+    }
+    int width = heif_image_handle_get_ispe_width(self->handle);
+    int height = heif_image_handle_get_ispe_height(self->handle);
+    PyObject* transformations = PyList_New(0);
+    for (int i = 0; transformations && i < n_properties; i++) {
+        PyObject* transformation;
+        enum heif_item_property_type type = heif_item_get_property_type(ctx, item_id, property_ids[i]);
+        if (type == heif_item_property_type_transform_rotation) {
+            int angle = heif_item_get_property_transform_rotation_ccw(ctx, item_id, property_ids[i]);
+            if (angle == 90 || angle == 270) {
+                int rotated_width = height;
+                height = width;
+                width = rotated_width;
+            }
+            transformation = Py_BuildValue("(si)", "irot", angle);
+        }
+        else if (type == heif_item_property_type_transform_mirror)
+            transformation = Py_BuildValue(
+                "(si)", "imir", (int)heif_item_get_property_transform_mirror(ctx, item_id, property_ids[i])
+            );
+        else if (type == heif_item_property_type_transform_crop) {
+            int left, top, right, bottom;
+            heif_item_get_property_transform_crop_borders(
+                ctx, item_id, property_ids[i], width, height, &left, &top, &right, &bottom
+            );
+            transformation = Py_BuildValue("(siiiiii)", "clap", left, top, right, bottom, width, height);
+            width -= left + right;
+            height -= top + bottom;
+        }
+        else
+            continue;
+        if (!transformation || PyList_Append(transformations, transformation) < 0)
+            Py_CLEAR(transformations);
+        Py_XDECREF(transformation);
+    }
+    free(property_ids);
+    heif_context_free(ctx);
+    if (!transformations)
+        return NULL;
+    PyObject* result = PyList_AsTuple(transformations);
+    Py_DECREF(transformations);
+    return result;
+}
+
 /* =========== CtxImage properties available to Python Part ======== */
 
 static struct PyGetSetDef _CtxImage_getseters[] = {
@@ -1713,12 +2180,16 @@ static struct PyGetSetDef _CtxImage_getseters[] = {
     {"camera_intrinsic_matrix", (getter)_CtxImage_camera_intrinsic_matrix, NULL, NULL, NULL},
     {"camera_extrinsic_matrix_rot", (getter)_CtxImage_camera_extrinsic_matrix_rot, NULL, NULL, NULL},
     {"tiling", (getter)_CtxImage_tiling, NULL, NULL, NULL},
+    {"item_id", (getter)_CtxImage_item_id, NULL, NULL, NULL},
+    {"transformations", (getter)_CtxImage_transformations, NULL, NULL, NULL},
     {NULL, NULL, NULL, NULL, NULL}
 };
 
 static struct PyMethodDef _CtxImage_methods[] = {
+    {"read_file", (PyCFunction)_CtxImage_read_file, METH_NOARGS},
     {"get_aux_image", (PyCFunction)_CtxImage_get_aux_image, METH_O},
     {"get_aux_type", (PyCFunction)_CtxImage_get_aux_type, METH_O},
+    {"get_thumbnail", (PyCFunction)_CtxImage_get_thumbnail, METH_O},
     {NULL, NULL}
 };
 
@@ -1773,6 +2244,51 @@ static PyObject* _CtxWrite(PyObject* self, PyObject* args) {
     return (PyObject*)ctx_write;
 }
 
+static PyObject* _entity_groups(struct heif_context* ctx) {
+    int n_groups = 0;
+    struct heif_entity_group* groups = heif_context_get_entity_groups(ctx, 0, 0, &n_groups);
+    PyObject* groups_list = PyList_New(n_groups);
+    if (!groups_list) {
+        heif_entity_groups_release(groups, n_groups);
+        return NULL;
+    }
+    for (int i = 0; i < n_groups; i++) {
+        PyObject* group = PyDict_New();
+        PyObject* entities = PyList_New(groups[i].num_entities);
+        if (!group || !entities) {
+            Py_XDECREF(group);
+            Py_XDECREF(entities);
+            Py_DECREF(groups_list);
+            heif_entity_groups_release(groups, n_groups);
+            return NULL;
+        }
+        int failed = 0;
+        for (uint32_t k = 0; (k < groups[i].num_entities) && !failed; k++) {
+            PyObject* entity = PyLong_FromUnsignedLong(groups[i].entities[k]);
+            if (entity)
+                PyList_SET_ITEM(entities, k, entity);
+            else
+                failed = 1;
+        }
+        uint32_t type = groups[i].entity_group_type;
+        char fourcc[4] = {(char)(type >> 24), (char)(type >> 16), (char)(type >> 8), (char)type};
+        failed = failed ||
+            __PyDict_SetItemString(group, "id", PyLong_FromUnsignedLong(groups[i].entity_group_id)) < 0 ||
+            __PyDict_SetItemString(group, "type", PyUnicode_DecodeLatin1(fourcc, 4, NULL)) < 0 ||
+            PyDict_SetItemString(group, "entities", entities) < 0;
+        Py_DECREF(entities);
+        if (failed) {
+            Py_DECREF(group);
+            Py_DECREF(groups_list);
+            heif_entity_groups_release(groups, n_groups);
+            return NULL;
+        }
+        PyList_SET_ITEM(groups_list, i, group);
+    }
+    heif_entity_groups_release(groups, n_groups);
+    return groups_list;
+}
+
 static PyObject* _load_file(PyObject* self, PyObject* args) {
     int hdr_to_8bit, threads_count, bgr_mode, remove_stride, hdr_to_16bit, disable_security_limits;
     PyObject *heif_bytes;
@@ -1789,6 +2305,10 @@ static PyObject* _load_file(PyObject* self, PyObject* args) {
                           &decoder_id,
                           &disable_security_limits))
         return NULL;
+    if (strlen(decoder_id) >= DECODER_ID_SIZE) {
+        PyErr_Format(PyExc_ValueError, "decoder ID is longer than %d bytes", DECODER_ID_SIZE - 1);
+        return NULL;
+    }
 
     struct heif_context* heif_ctx = heif_context_alloc();
 
@@ -1796,8 +2316,22 @@ static PyObject* _load_file(PyObject* self, PyObject* args) {
         heif_context_set_security_limits(heif_ctx, heif_get_disabled_security_limits());
     }
 
-    if (check_error(heif_context_read_from_memory_without_copy(
-                        heif_ctx, (void*)PyBytes_AS_STRING(heif_bytes), PyBytes_GET_SIZE(heif_bytes), NULL))) {
+    CtxReaderObject* reader = NULL;
+    struct heif_error error;
+    if (Py_TYPE(heif_bytes) == &CtxReader_Type) {
+        reader = (CtxReaderObject*)heif_bytes;
+        reader->position = 0;
+        reader->missing_start = -1;
+        error = heif_context_read_from_reader(heif_ctx, &ph_reader, reader, NULL);
+    }
+    else
+        error = heif_context_read_from_memory_without_copy(
+            heif_ctx, (void*)PyBytes_AS_STRING(heif_bytes), PyBytes_GET_SIZE(heif_bytes), NULL);
+    if ((reader) && (reader->missing_start >= 0)) {
+        heif_context_free(heif_ctx);
+        Py_RETURN_NONE;
+    }
+    if (check_error(error)) {
         heif_context_free(heif_ctx);
         return NULL;
     }
@@ -1827,7 +2361,6 @@ static PyObject* _load_file(PyObject* self, PyObject* args) {
     enum heif_colorspace colorspace;
     enum heif_chroma chroma;
     struct heif_image_handle* handle;
-    struct heif_error error;
     for (int i = 0; i < n_images; i++) {
         int primary = 0;
         if (images_ids[i] == primary_image_id) {
@@ -1842,9 +2375,8 @@ static PyObject* _load_file(PyObject* self, PyObject* args) {
                 PyObject* ctx_image = _CtxImage(
                     handle, hdr_to_8bit, bgr_mode, remove_stride, hdr_to_16bit, primary, heif_bytes,
                     decoder_id, colorspace, chroma);
-                if (!ctx_image) {
+                if (!ctx_image) {  // `_CtxImage` has released the handle
                     Py_DECREF(images_list);
-                    heif_image_handle_release(handle);
                     free(images_ids);
                     heif_context_free(heif_ctx);
                     return NULL;
@@ -1860,8 +2392,21 @@ static PyObject* _load_file(PyObject* self, PyObject* args) {
         }
     }
     free(images_ids);
+    PyObject* entity_groups = _entity_groups(heif_ctx);
     heif_context_free(heif_ctx);
-    return images_list;
+    if (!entity_groups) {
+        Py_DECREF(images_list);
+        return NULL;
+    }
+    if ((reader) && (reader->missing_start >= 0)) {
+        Py_DECREF(images_list);
+        Py_DECREF(entity_groups);
+        Py_RETURN_NONE;
+    }
+    PyObject* result = PyTuple_Pack(2, images_list, entity_groups);
+    Py_DECREF(images_list);
+    Py_DECREF(entity_groups);
+    return result;
 }
 
 static PyObject* _get_lib_info(PyObject* self) {
@@ -1939,6 +2484,7 @@ static PyObject* _load_plugin(PyObject* self, PyObject* args) {
 
 static PyMethodDef heifMethods[] = {
     {"CtxWrite", (PyCFunction)_CtxWrite, METH_VARARGS},
+    {"CtxReader", (PyCFunction)_CtxReader, METH_VARARGS},
     {"load_file", (PyCFunction)_load_file, METH_VARARGS},
     {"get_lib_info", (PyCFunction)_get_lib_info, METH_NOARGS},
     {"load_plugins", (PyCFunction)_load_plugins, METH_VARARGS},
@@ -1966,6 +2512,17 @@ static PyTypeObject CtxWrite_Type = {
     .tp_methods = _CtxWrite_methods,
 };
 
+static PyTypeObject CtxReader_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "CtxReader",
+    .tp_basicsize = sizeof(CtxReaderObject),
+    .tp_itemsize = 0,
+    .tp_dealloc = (destructor)_CtxReader_destructor,
+    .tp_flags = Py_TPFLAGS_DEFAULT,
+    .tp_getset = _CtxReader_getseters,
+    .tp_methods = _CtxReader_methods,
+};
+
 static PyBufferProcs _CtxImage_as_buffer = {
     .bf_getbuffer = (getbufferproc)_CtxImage_getbuffer,
 };
@@ -1990,6 +2547,9 @@ static int setup_module(PyObject* m) {
         return -1;
 
     if (PyType_Ready(&CtxImage_Type) < 0)
+        return -1;
+
+    if (PyType_Ready(&CtxReader_Type) < 0)
         return -1;
 
     heif_init(NULL);

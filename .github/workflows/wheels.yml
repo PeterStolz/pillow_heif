@@ -25,7 +25,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  EXPECTED_DISTS: 70
+  EXPECTED_DISTS: 67
 
 jobs:
   check-version:
@@ -91,7 +91,7 @@ jobs:
 
       - name: Reduce build to oldest and newest stable Python
         if: github.event_name == 'pull_request'
-        run: echo 'CIBW_BUILD=cp310-* cp315-*' >> "$GITHUB_ENV"
+        run: echo 'CIBW_BUILD=cp311-* cp315-*' >> "$GITHUB_ENV"
 
       - name: Restore dependencies cache
         if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
@@ -102,7 +102,7 @@ jobs:
           key: deps-linux-${{ matrix.libc }}-${{ matrix.arch }}-${{ hashFiles('libheif/build_libs.py') }}
 
       - name: Run cibuildwheel
-        uses: pypa/cibuildwheel@e090b81e30c4d855ea63bf4b6e59204c09a101ae # v4.2.1
+        uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
         env:
           CIBW_ARCHS: ${{ matrix.arch }}
           CIBW_SKIP: ${{ matrix.libc == 'manylinux' && '*-musllinux*' || '*-manylinux*' }}
@@ -125,7 +125,7 @@ jobs:
           key: deps-linux-${{ matrix.libc }}-${{ matrix.arch }}-${{ hashFiles('libheif/build_libs.py') }}
 
       - name: Upload built wheels
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-linux-${{ matrix.libc }}-${{ matrix.arch }}
           path: wheelhouse/*.whl
@@ -134,7 +134,7 @@ jobs:
 
       - name: Upload coverage data
         if: github.event_name != 'push'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-linux-${{ matrix.libc }}-${{ matrix.arch }}
           path: coverage-data/
@@ -161,16 +161,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.14"
+          python-version: "3.15"
 
       - name: Uninstall libheif from homebrew
         run: brew uninstall --force --ignore-dependencies imagemagick libheif x265 aom libde265 jpeg-turbo
 
       - name: Reduce build to oldest and newest stable Python
         if: github.event_name == 'pull_request'
-        run: echo 'CIBW_BUILD=cp310-* cp315-*' >> "$GITHUB_ENV"
+        run: echo 'CIBW_BUILD=cp311-* cp315-*' >> "$GITHUB_ENV"
 
       - name: Restore dependencies cache
         if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
@@ -187,7 +187,7 @@ jobs:
         run: brew install libjpeg little-cms2
 
       - name: Run cibuildwheel
-        uses: pypa/cibuildwheel@e090b81e30c4d855ea63bf4b6e59204c09a101ae # v4.2.1
+        uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
         env:
           CIBW_ARCHS: ${{ matrix.arch }}
           CIBW_ENVIRONMENT_MACOS: >-
@@ -204,7 +204,7 @@ jobs:
           key: deps-macos-${{ matrix.arch }}-${{ hashFiles('libheif/build_libs.py') }}
 
       - name: Upload built wheels
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-macos-${{ matrix.arch }}
           path: wheelhouse/*.whl
@@ -213,7 +213,7 @@ jobs:
 
       - name: Upload coverage data
         if: github.event_name != 'push'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-macos-${{ matrix.arch }}
           path: coverage-data/
@@ -249,10 +249,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.14"
-      - uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2.32.0
+          python-version: "3.15"
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
         with:
           location: C:/temp
           msystem: ${{ matrix.msystem }}
@@ -272,7 +272,7 @@ jobs:
           Get-ChildItem -Path $Env:MSYS2_PREFIX/bin -Force | Format-List
           & "$Env:MSYS2_PREFIX/bin/strip" -s -v "$Env:MSYS2_PREFIX/bin/libheif.dll"
           & "$Env:MSYS2_PREFIX/bin/strip" -s -v "$Env:MSYS2_PREFIX/bin/libde265-0.dll"
-          & "$Env:MSYS2_PREFIX/bin/strip" -s -v "$Env:MSYS2_PREFIX/bin/libx265-216.dll"
+          & "$Env:MSYS2_PREFIX/bin/strip" -s -v "$Env:MSYS2_PREFIX/bin/libx265-217.dll"
           & "$Env:MSYS2_PREFIX/bin/strip" -s -v "$Env:MSYS2_PREFIX/bin/libwinpthread-1.dll"
           & "$Env:MSYS2_PREFIX/bin/strip" -s -v "$Env:MSYS2_PREFIX/bin/libgcc_s_seh-1.dll"
           & "$Env:MSYS2_PREFIX/bin/strip" -s -v "$Env:MSYS2_PREFIX/bin/libstdc++-6.dll"
@@ -280,10 +280,10 @@ jobs:
       - name: Reduce build to oldest and newest stable Python
         if: github.event_name == 'pull_request'
         shell: bash
-        run: echo 'CIBW_BUILD=cp310-* cp315-*' >> "$GITHUB_ENV"
+        run: echo 'CIBW_BUILD=cp311-* cp315-*' >> "$GITHUB_ENV"
 
       - name: Run cibuildwheel
-        uses: pypa/cibuildwheel@e090b81e30c4d855ea63bf4b6e59204c09a101ae # v4.2.1
+        uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
         env:
           CIBW_ARCHS: ${{ matrix.arch }}
           CIBW_ENVIRONMENT_WINDOWS: >-
@@ -292,7 +292,7 @@ jobs:
           CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: "delvewheel repair -vv -w {dest_dir} {wheel} --add-path ${{ env.MSYS2_PREFIX }}/bin"
 
       - name: Upload built wheels
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-windows-${{ matrix.arch_name }}
           path: wheelhouse/*.whl
@@ -301,7 +301,7 @@ jobs:
 
       - name: Upload coverage data
         if: github.event_name != 'push'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-windows-${{ matrix.arch_name }}
           path: coverage-data/
@@ -320,9 +320,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.14"
+          python-version: "3.15"
 
       - name: Install requirements
         run: |
@@ -367,7 +367,7 @@ jobs:
         run: python3 -m pytest
 
       - name: Upload sdist
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-sdist
           path: wheelhouse/*.tar.gz
@@ -379,7 +379,7 @@ jobs:
     needs: [ build-linux, build-macos, build-windows, sdist ]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           pattern: dist-*
@@ -409,11 +409,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.14"
+          python-version: "3.15"
 
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: coverage-data
           pattern: coverage-*
@@ -426,7 +426,7 @@ jobs:
           python3 -m coverage xml
 
       - name: Upload report to Codecov
-        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: ./coverage.xml
@@ -456,14 +456,14 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           pattern: dist-*
           merge-multiple: true
 
       - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           skip-existing: true
 
@@ -475,7 +475,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           pattern: dist-*
