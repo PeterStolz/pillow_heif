@@ -156,6 +156,9 @@ class HeifImage(BaseImage):
     def __init__(self, c_image):
         super().__init__(c_image)
         metadata: list[dict] = c_image.metadata
+        # The extension returns None for a metadata block libheif could not read.
+        if None in metadata:
+            raise ValueError("Invalid input: unreadable HEIF metadata block")
         exif = _retrieve_exif(metadata)
         xmp = _retrieve_xmp(metadata)
         thumbnails: list[int | None] = [i for i in c_image.thumbnails if i is not None] if options.THUMBNAILS else []
