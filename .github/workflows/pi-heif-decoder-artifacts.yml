@@ -27,7 +27,7 @@ concurrency:
 
 env:
   # The release line: <upstream pillow-heif version>.postN. Tags must be pi-heif-decoder-v<this>.
-  PI_HEIF_VERSION: 1.7.0.post4
+  PI_HEIF_VERSION: 1.7.0.post5
   # 69 wheels (the pyproject `[tool.cibuildwheel]` matrix on 8 platforms) + 1 sdist.
   EXPECTED_DISTS: 70
 

@@ -31,8 +31,8 @@ LIBX265_URL = "https://bitbucket.org/multicoreware/x265_git/downloads/x265_4.2.t
 LIBX265_SHA256 = "40b1ea0453e0309f0eba934e0ddf533f8f6295966679e8894e8f1c1c8d5e1210"
 LIBDE265_URL = "https://github.com/strukturag/libde265/releases/download/v1.1.3/libde265-1.1.3.tar.gz"
 LIBDE265_SHA256 = "554228bd17788c99a7e63b37ab5634722190e6e2bf60c1dcb01cef328e133905"
-LIBHEIF_URL = "https://github.com/strukturag/libheif/releases/download/v1.23.4/libheif-1.23.4.tar.gz"
-LIBHEIF_SHA256 = "d0c02b4b0e978f34a1974b6f3eea7975a537bf7a9195ffeea38e7242ff316fdd"
+LIBHEIF_URL = "https://github.com/strukturag/libheif/releases/download/v1.23.7/libheif-1.23.7.tar.gz"
+LIBHEIF_SHA256 = "f7483e818503ea6224c8863e4a56ac02c7089021a98472c811c12aa19faf2475"
 
 
 def download_file(url: str, out_path: str) -> bool:

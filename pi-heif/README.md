@@ -40,7 +40,7 @@ upstream releases of both the Python code and the native libraries.
 | Import name | `pi_heif` (drop-in for the discontinued `pi-heif`) |
 | Python | CPython 3.10 – 3.15 (incl. free-threaded 3.14t/3.15t), PyPy 3.11 |
 | Wheels | manylinux + musllinux (x86_64, aarch64), macOS (arm64, x86_64), Windows (x64, arm64) + sdist |
-| libheif | 1.23.4 |
+| libheif | 1.23.7 |
 | libde265 | 1.1.3 |
 | Encoders | none (only the built-in `mask` pseudo-encoder is reported) |
 | Decoders | HEVC via libde265 — no AV1/AVIF decoder is bundled; use Pillow's own AVIF support |
@@ -105,7 +105,7 @@ im.show()
 import pi_heif
 
 info = pi_heif.libheif_info()
-assert info["libheif"] == "1.23.4"
+assert info["libheif"] == "1.23.7"
 assert "version 1.1.3" in info["decoders"]["libde265"]
 assert info["encoders"] == {"mask": "mask"}
 ```

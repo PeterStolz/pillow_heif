@@ -1,6 +1,6 @@
-This wheel bundles decoder-only libheif 1.23.4 and libde265. Both libraries
+This wheel bundles decoder-only libheif 1.23.7 and libde265. Both libraries
 are dynamically linked and licensed under LGPL-3.0-or-later. Source and license:
-https://github.com/strukturag/libheif/tree/v1.23.4
+https://github.com/strukturag/libheif/tree/v1.23.7
 
 https://github.com/strukturag/libde265
 
